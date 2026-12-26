@@ -17,7 +17,8 @@ public class ApiService
 
     public ApiService()
     {
-        _httpClient = new HttpClient();
+        // A shorter timeout keeps requests stuck on sockets that went stale during sleep from hanging for 100s.
+        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
 #if DEBUG
         _httpClient.DefaultRequestHeaders.Add("Accept", "*/*");
 #endif

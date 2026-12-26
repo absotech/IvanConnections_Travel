@@ -17,7 +17,15 @@ namespace IvanConnections_Travel
 
         protected override Window CreateWindow(IActivationState? activationState)
         {
-            return new Window(_services.GetRequiredService<AppShell>());
+            var window = new Window(_services.GetRequiredService<AppShell>());
+
+            // Let the vehicle service know about sleep / wake so failed requests caused by the app
+            // being minimized are not reported as "no internet connection".
+            var vehicleService = _services.GetRequiredService<IvanConnections_Travel.Services.IVehicleService>();
+            window.Stopped += (_, _) => vehicleService.OnAppSleeping();
+            window.Resumed += (_, _) => vehicleService.OnAppResumed();
+
+            return window;
         }
     }
 }

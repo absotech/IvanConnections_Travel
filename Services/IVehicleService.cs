@@ -41,4 +41,10 @@ public interface IVehicleService : INotifyPropertyChanged
     void StartPeriodicRefresh();
     void StopPeriodicRefresh();
     Task RefreshAsync(bool forced = false);
+
+    /// <summary>Called when the app goes to the background (minimized / screen off).</summary>
+    void OnAppSleeping();
+
+    /// <summary>Called when the app comes back to the foreground after sleeping.</summary>
+    void OnAppResumed();
 }

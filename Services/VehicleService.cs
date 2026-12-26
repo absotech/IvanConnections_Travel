@@ -12,10 +12,23 @@ public partial class VehicleService : ObservableObject, IVehicleService, IDispos
     public const string RefreshIntervalPreferenceKey = "RefreshIntervalSeconds";
     public const int DefaultRefreshIntervalSeconds = 5;
 
+    // Number of consecutive failed refreshes (while the device reports network access)
+    // before the app is considered offline. Avoids flagging transient errors as "no internet".
+    private const int FailuresBeforeOffline = 2;
+
+    // After waking from sleep the network stack / pooled sockets may need a moment to recover.
+    private static readonly TimeSpan ResumeGracePeriod = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan[] ResumeRetryDelays =
+        [TimeSpan.Zero, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4)];
+
     private readonly ApiService _apiService;
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
     private CancellationTokenSource? _cts;
     private PeriodicTimer? _timer;
+    private volatile bool _isInBackground;
+    private int _consecutiveFailures;
+    private DateTime _resumeGraceUntilUtc = DateTime.MinValue;
+    private CancellationTokenSource? _resumeCts;
 
     public string? DeviceId { get; set; }
 
@@ -71,6 +84,87 @@ public partial class VehicleService : ObservableObject, IVehicleService, IDispos
 
         WeakReferenceMessenger.Default.Register<RefreshIntervalChangedMessage>(this,
             (_, m) => RefreshIntervalSeconds = m.Value);
+
+        try
+        {
+            Connectivity.Current.ConnectivityChanged += OnConnectivityChanged;
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"[VehicleService] Connectivity unavailable: {ex.Message}");
+        }
+    }
+
+    private static bool HasNetworkAccess()
+    {
+        try
+        {
+            var access = Connectivity.Current.NetworkAccess;
+            // Unknown is treated as "maybe connected" so only real failures decide.
+            return access is NetworkAccess.Internet or NetworkAccess.ConstrainedInternet or NetworkAccess.Unknown;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private void OnConnectivityChanged(object? sender, ConnectivityChangedEventArgs e)
+    {
+        if (_isInBackground) return;
+
+        if (!HasNetworkAccess())
+        {
+            SetOnMain(() => IsOffline = true);
+            return;
+        }
+
+        // Network came back: try again right away instead of waiting for the next tick.
+        Interlocked.Exchange(ref _consecutiveFailures, 0);
+        if (_cts != null) _ = RefreshCoreAsync(forced: false, showBusy: false);
+    }
+
+    public void OnAppSleeping()
+    {
+        _isInBackground = true;
+        _resumeCts?.Cancel();
+    }
+
+    public void OnAppResumed()
+    {
+        if (!_isInBackground) return;
+        _isInBackground = false;
+
+        Interlocked.Exchange(ref _consecutiveFailures, 0);
+        _resumeGraceUntilUtc = DateTime.UtcNow + ResumeGracePeriod;
+
+        if (!HasNetworkAccess())
+        {
+            SetOnMain(() => IsOffline = true);
+            return;
+        }
+
+        if (_cts == null) return; // periodic refresh not active (main page not visible)
+
+        _resumeCts?.Cancel();
+        _resumeCts?.Dispose();
+        _resumeCts = new CancellationTokenSource();
+        _ = RefreshAfterResumeAsync(_resumeCts.Token);
+    }
+
+    private async Task RefreshAfterResumeAsync(CancellationToken token)
+    {
+        try
+        {
+            foreach (var delay in ResumeRetryDelays)
+            {
+                if (delay > TimeSpan.Zero) await Task.Delay(delay, token).ConfigureAwait(false);
+                if (token.IsCancellationRequested || _isInBackground) return;
+                if (await RefreshCoreAsync(forced: false, showBusy: false).ConfigureAwait(false)) return;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
     }
 
     /// <summary>
@@ -121,7 +215,7 @@ public partial class VehicleService : ObservableObject, IVehicleService, IDispos
         {
             while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
             {
-                if (IsPaused) continue;
+                if (IsPaused || _isInBackground) continue;
                 try
                 {
                     await RefreshCoreAsync(forced: false, showBusy: false).ConfigureAwait(false);
@@ -138,10 +232,11 @@ public partial class VehicleService : ObservableObject, IVehicleService, IDispos
 
     public Task RefreshAsync(bool forced = false) => RefreshCoreAsync(forced, showBusy: forced);
 
-    private async Task RefreshCoreAsync(bool forced, bool showBusy)
+    /// <returns>True when the refresh succeeded (or was skipped), false when it failed.</returns>
+    private async Task<bool> RefreshCoreAsync(bool forced, bool showBusy)
     {
         // Background polls are simply skipped if a refresh is already running.
-        if (!await _refreshGate.WaitAsync(forced ? Timeout.Infinite : 0).ConfigureAwait(false)) return;
+        if (!await _refreshGate.WaitAsync(forced ? Timeout.Infinite : 0).ConfigureAwait(false)) return true;
 
         if (showBusy) SetOnMain(() => IsBusy = true);
         try
@@ -150,19 +245,22 @@ public partial class VehicleService : ObservableObject, IVehicleService, IDispos
 
             if (isNotModified)
             {
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
                 SetOnMain(() =>
                 {
                     IsOffline = false;
                     LastUpdatedUtc = DateTime.UtcNow;
                 });
-                return;
+                return true;
             }
 
             if (freshVehicles is null)
             {
-                SetOnMain(() => IsOffline = true);
-                return;
+                HandleRefreshFailure();
+                return false;
             }
+
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
 
             _allVehicles = freshVehicles;
 
@@ -176,17 +274,39 @@ public partial class VehicleService : ObservableObject, IVehicleService, IDispos
                 PopulateRoutes(_allVehicles);
                 UpdateVehiclesInternal(GetFilteredVehicles(_allVehicles));
             });
+            return true;
         }
         catch (Exception ex)
         {
             Debug.WriteLine($"[VehicleService] Refresh Error: {ex.Message}");
-            SetOnMain(() => IsOffline = true);
+            HandleRefreshFailure();
+            return false;
         }
         finally
         {
             if (showBusy) SetOnMain(() => IsBusy = false);
             _refreshGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Decides whether a failed refresh means "no internet" or just a transient error
+    /// (e.g. requests interrupted by the app being minimized / waking from sleep).
+    /// </summary>
+    private void HandleRefreshFailure()
+    {
+        // Failures while in the background are expected (OS suspends networking); ignore them.
+        if (_isInBackground) return;
+
+        if (!HasNetworkAccess())
+        {
+            SetOnMain(() => IsOffline = true);
+            return;
+        }
+
+        var failures = Interlocked.Increment(ref _consecutiveFailures);
+        if (DateTime.UtcNow < _resumeGraceUntilUtc) return;
+        if (failures >= FailuresBeforeOffline) SetOnMain(() => IsOffline = true);
     }
 
     private static void SetOnMain(Action action)
@@ -298,6 +418,10 @@ public partial class VehicleService : ObservableObject, IVehicleService, IDispos
     public void Dispose()
     {
         StopPeriodicRefresh();
+        _resumeCts?.Cancel();
+        _resumeCts?.Dispose();
+        _resumeCts = null;
+        try { Connectivity.Current.ConnectivityChanged -= OnConnectivityChanged; } catch { }
         WeakReferenceMessenger.Default.UnregisterAll(this);
         _refreshGate.Dispose();
         GC.SuppressFinalize(this);
